@@ -147,6 +147,11 @@ export async function get_mod_full_path(path: string, projectPath: string): Prom
 	return await invoke('plugin:profile|profile_get_mod_full_path', { path, projectPath })
 }
 
+// Copy this profile's mods into the native launcher (.minecraft/mods) directory
+export async function sync_mods_to_native_minecraft(path: string): Promise<number> {
+	return await invoke('plugin:profile|profile_sync_mods_to_native_minecraft', { path })
+}
+
 // Get optimal java version from profile
 // Returns a java version
 export async function get_optimal_jre_key(path: string): Promise<string | null> {

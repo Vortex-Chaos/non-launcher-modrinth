@@ -228,6 +228,65 @@ pub async fn get_mod_full_path(
     Ok(path.join(project_path))
 }
 
+/// Syncs profile mods into the native Minecraft launcher mods directory.
+/// This enables launching the same installed mods from the default launcher.
+#[tracing::instrument]
+pub async fn sync_mods_to_native_minecraft(path: &str) -> crate::Result<usize> {
+    let source_mods_dir = get_full_path(path).await?.join("mods");
+    if !source_mods_dir.exists() {
+        return Ok(0);
+    }
+
+    let target_mods_dir = get_native_minecraft_dir()?.join("mods");
+    io::create_dir_all(&target_mods_dir).await?;
+
+    let mut copied_count = 0usize;
+    let mut source_entries = io::read_dir(&source_mods_dir).await?;
+    while let Some(entry) = source_entries.next_entry().await? {
+        let file_type = entry.file_type().await?;
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let source_path = entry.path();
+        let destination_path = target_mods_dir.join(entry.file_name());
+
+        let bytes = io::read(&source_path).await?;
+        io::write(&destination_path, bytes).await?;
+        copied_count += 1;
+    }
+
+    Ok(copied_count)
+}
+
+fn get_native_minecraft_dir() -> crate::Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(app_data) = dirs::data_dir() {
+            return Ok(app_data.join(".minecraft"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return Ok(home
+                .join("Library")
+                .join("Application Support")
+                .join("minecraft"));
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        return Ok(home.join(".minecraft"));
+    }
+
+    Err(crate::ErrorKind::OtherError(
+        "Failed to resolve native Minecraft directory".to_string(),
+    )
+    .into())
+}
+
 /// Edit a profile using a given asynchronous closure
 pub async fn edit<Fut>(
     path: &str,
