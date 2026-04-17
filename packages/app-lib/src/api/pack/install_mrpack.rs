@@ -8,19 +8,53 @@ use crate::pack::install_from::{
 use crate::state::{
     CacheBehaviour, CachedEntry, ProfileInstallStage, SideType, cache_file_hash,
 };
-use crate::util::fetch::{fetch_mirrors, sha1_async, write};
+use crate::util::fetch::{fetch, fetch_mirrors, sha1_async, write};
 use crate::util::io;
 use crate::{State, profile};
 use async_zip::base::read::seek::ZipFileReader;
 use futures::StreamExt;
 use path_util::SafeRelativeUtf8UnixPathBuf;
+use serde::Deserialize;
 
 use super::install_from::{
-    CreatePack, CreatePackLocation, PackFormat, generate_pack_from_file,
-    generate_pack_from_version_id,
+    CreatePack, CreatePackLocation, PackDependency, PackFormat,
+    generate_pack_from_file, generate_pack_from_version_id,
 };
 use crate::data::ProjectType;
+use std::collections::HashMap;
 use std::io::{Cursor, ErrorKind};
+use std::path::Path;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseforgeManifest {
+    name: String,
+    overrides: Option<String>,
+    minecraft: CurseforgeMinecraft,
+    files: Vec<CurseforgeFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseforgeMinecraft {
+    version: String,
+    mod_loaders: Vec<CurseforgeModLoader>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseforgeModLoader {
+    id: String,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseforgeFile {
+    project_id: u64,
+    file_id: u64,
+    required: bool,
+}
 
 /// Install a pack
 /// Wrapper around install_pack_files that generates a pack creation description, and
@@ -94,13 +128,32 @@ pub async fn install_zipped_mrpack_files(
         })?;
 
     // Extract index of modrinth.index.json
-    let Some(manifest_idx) = zip_reader.file().entries().iter().position(|f| {
+    let manifest_idx = zip_reader.file().entries().iter().position(|f| {
         matches!(f.filename().as_str(), Ok("modrinth.index.json"))
-    }) else {
-        return Err(crate::Error::from(crate::ErrorKind::InputError(
-            "No pack manifest found in mrpack".to_string(),
-        )));
-    };
+    });
+
+    if manifest_idx.is_none() {
+        let curseforge_manifest_idx = zip_reader
+            .file()
+            .entries()
+            .iter()
+            .position(|f| matches!(f.filename().as_str(), Ok("manifest.json")))
+            .ok_or_else(|| {
+                crate::Error::from(crate::ErrorKind::InputError(
+                    "No pack manifest found in archive (expected modrinth.index.json or manifest.json)"
+                        .to_string(),
+                ))
+            })?;
+
+        return install_curseforge_zip_files(
+            create_pack,
+            &mut zip_reader,
+            curseforge_manifest_idx,
+            ignore_lock,
+        )
+        .await;
+    }
+    let manifest_idx = manifest_idx.expect("checked above");
 
     let mut manifest = String::new();
     let mut reader = zip_reader.reader_with_entry(manifest_idx).await?;
@@ -349,6 +402,238 @@ pub async fn install_zipped_mrpack_files(
     }
 
     Ok::<String, crate::Error>(profile_path.clone())
+}
+
+async fn install_curseforge_zip_files(
+    create_pack: CreatePack,
+    zip_reader: &mut ZipFileReader<Cursor<&bytes::Bytes>>,
+    manifest_idx: usize,
+    ignore_lock: bool,
+) -> crate::Result<String> {
+    let state = &State::get().await?;
+    let description = create_pack.description.clone();
+    let profile_path = description.profile_path.clone();
+    let icon_exists = description.icon.is_some();
+
+    let mut manifest = String::new();
+    let mut reader = zip_reader.reader_with_entry(manifest_idx).await?;
+    reader.read_to_string_checked(&mut manifest).await?;
+    let curseforge: CurseforgeManifest = serde_json::from_str(&manifest)?;
+
+    let mut dependencies: HashMap<PackDependency, String> = HashMap::new();
+    dependencies.insert(
+        PackDependency::Minecraft,
+        curseforge.minecraft.version.clone(),
+    );
+
+    if let Some(loader) = curseforge
+        .minecraft
+        .mod_loaders
+        .iter()
+        .find(|loader| loader.primary)
+        .or_else(|| curseforge.minecraft.mod_loaders.first())
+    {
+        if let Some((dep, version)) = parse_curseforge_loader(&loader.id) {
+            dependencies.insert(dep, version);
+        }
+    }
+
+    set_profile_information(
+        profile_path.clone(),
+        &description,
+        &curseforge.name,
+        &dependencies,
+        ignore_lock,
+    )
+    .await?;
+
+    let loading_bar = init_or_edit_loading(
+        description.existing_loading_bar,
+        LoadingBarType::PackDownload {
+            profile_path: profile_path.clone(),
+            pack_name: curseforge.name.clone(),
+            icon: description.icon,
+            pack_id: description.project_id,
+            pack_version: description.version_id,
+        },
+        100.0,
+        "Installing CurseForge modpack",
+    )
+    .await?;
+
+    let required_files = curseforge
+        .files
+        .iter()
+        .filter(|file| file.required)
+        .collect::<Vec<_>>();
+
+    for (index, file_entry) in required_files.iter().enumerate() {
+        emit_loading(
+            &loading_bar,
+            70.0 / required_files.len().max(1) as f64,
+            Some(&format!(
+                "Downloading CurseForge file {}/{}",
+                index + 1,
+                required_files.len()
+            )),
+        )?;
+
+        let download_url = get_curseforge_download_url(
+            file_entry.project_id,
+            file_entry.file_id,
+        )
+        .await?;
+
+        let file_name = Path::new(&download_url)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| {
+                format!(
+                    "cf-{}-{}.jar",
+                    file_entry.project_id, file_entry.file_id
+                )
+            });
+
+        let file =
+            fetch(&download_url, None, &state.fetch_semaphore, &state.pool)
+                .await?;
+        let relative_path = format!("mods/{file_name}");
+        let target_path = profile::get_full_path(&profile_path)
+            .await?
+            .join(&relative_path);
+
+        let hash = sha1_async(file.clone()).await?;
+        cache_file_hash(
+            file.clone(),
+            &profile_path,
+            &relative_path,
+            Some(hash.as_str()),
+            Some(ProjectType::Mod),
+            &state.pool,
+        )
+        .await?;
+        write(&target_path, &file, &state.io_semaphore).await?;
+    }
+
+    let overrides_prefix = curseforge
+        .overrides
+        .unwrap_or_else(|| "overrides".to_string());
+    let override_file_entries = zip_reader
+        .file()
+        .entries()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let filename = file.filename().as_str().ok()?;
+            ((filename.starts_with(&format!("{overrides_prefix}/")))
+                && !filename.ends_with('/'))
+            .then(|| (index, file.clone()))
+        })
+        .collect::<Vec<_>>();
+    let override_file_entries_count = override_file_entries.len().max(1);
+
+    for (i, (index, file)) in override_file_entries.into_iter().enumerate() {
+        let relative_override_file_path =
+            SafeRelativeUtf8UnixPathBuf::try_from(
+                file.filename().as_str().unwrap().to_string(),
+            )?
+            .strip_prefix(overrides_prefix.as_str())
+            .map_err(|_| {
+                crate::Error::from(crate::ErrorKind::OtherError(
+                    "Failed to strip CurseForge overrides prefix".to_string(),
+                ))
+            })?;
+
+        let mut file_bytes = vec![];
+        let mut reader = zip_reader.reader_with_entry(index).await?;
+        reader.read_to_end_checked(&mut file_bytes).await?;
+        let file_bytes = bytes::Bytes::from(file_bytes);
+
+        cache_file_hash(
+            file_bytes.clone(),
+            &profile_path,
+            relative_override_file_path.as_str(),
+            None,
+            ProjectType::get_from_parent_folder(
+                relative_override_file_path.as_str(),
+            ),
+            &state.pool,
+        )
+        .await?;
+
+        write(
+            &profile::get_full_path(&profile_path)
+                .await?
+                .join(relative_override_file_path.as_str()),
+            &file_bytes,
+            &state.io_semaphore,
+        )
+        .await?;
+
+        emit_loading(
+            &loading_bar,
+            30.0 / override_file_entries_count as f64,
+            Some(&format!(
+                "Extracting override {}/{}",
+                i + 1,
+                override_file_entries_count
+            )),
+        )?;
+    }
+
+    let potential_icon = profile::get_full_path(&profile_path)
+        .await?
+        .join("icon.png");
+    if !icon_exists && potential_icon.exists() {
+        profile::edit_icon(&profile_path, Some(&potential_icon)).await?;
+    }
+
+    if let Some(profile_val) = profile::get(&profile_path).await? {
+        crate::launcher::install_minecraft(
+            &profile_val,
+            Some(loading_bar),
+            false,
+        )
+        .await?;
+    }
+
+    Ok(profile_path)
+}
+
+fn parse_curseforge_loader(
+    loader_id: &str,
+) -> Option<(PackDependency, String)> {
+    let mut split = loader_id.splitn(2, '-');
+    let loader = split.next()?;
+    let version = split.next().unwrap_or_default().to_string();
+    match loader {
+        "forge" => Some((PackDependency::Forge, version)),
+        "neoforge" => Some((PackDependency::NeoForge, version)),
+        "fabricloader" | "fabric" => {
+            Some((PackDependency::FabricLoader, version))
+        }
+        "quilt" | "quiltloader" => Some((PackDependency::QuiltLoader, version)),
+        _ => None,
+    }
+}
+
+async fn get_curseforge_download_url(
+    project_id: u64,
+    file_id: u64,
+) -> crate::Result<String> {
+    let url = format!(
+        "https://addons-ecs.forgesvc.net/api/v2/addon/{project_id}/file/{file_id}/download-url"
+    );
+    let response = reqwest::get(url).await?.error_for_status()?;
+    let raw = response.text().await?;
+    let cleaned = raw.trim().trim_matches('"').to_string();
+    if cleaned.is_empty() {
+        return Err(crate::Error::from(crate::ErrorKind::InputError(
+            "CurseForge returned an empty download URL".to_string(),
+        )));
+    }
+    Ok(cleaned)
 }
 
 #[tracing::instrument(skip(mrpack_file))]

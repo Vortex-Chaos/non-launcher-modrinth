@@ -19,7 +19,7 @@ export function setupFilePickerProvider() {
 		async pickModpackFile() {
 			const result = await open({
 				multiple: false,
-				filters: [{ name: 'Modpack', extensions: ['mrpack'] }],
+				filters: [{ name: 'Modpack', extensions: ['mrpack', 'zip'] }],
 			})
 			if (!result) return null
 			const path = result.path ?? result

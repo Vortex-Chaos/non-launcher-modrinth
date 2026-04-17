@@ -24,6 +24,7 @@ pub fn init<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
             profile_get_optimal_jre_key,
             profile_get_full_path,
             profile_get_mod_full_path,
+            profile_sync_mods_to_native_minecraft,
             profile_list,
             profile_check_installed,
             profile_check_installed_batch,
@@ -156,6 +157,15 @@ pub async fn profile_get_mod_full_path(
     project_path: &str,
 ) -> Result<PathBuf> {
     let res = profile::get_mod_full_path(path, project_path).await?;
+    Ok(res)
+}
+
+// Sync profile mods to the native .minecraft/mods folder
+#[tauri::command]
+pub async fn profile_sync_mods_to_native_minecraft(
+    path: &str,
+) -> Result<usize> {
+    let res = profile::sync_mods_to_native_minecraft(path).await?;
     Ok(res)
 }
 
